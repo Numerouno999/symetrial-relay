@@ -76,28 +76,45 @@ def counts(m, mode):
     return mode == "all" or f"<@{ME}>" in (m.get("text") or "")
 
 
-def collect_slack(wm, hits):
+def count_channel(ch, wm_ts, oldest):
+    n = 0
+    for m in slack("conversations.history", channel=ch["id"], limit=100).get("messages", []):
+        if float(m.get("ts", 0)) > wm_ts and counts(m, ch["mode"]):
+            n += 1
+        if float(m.get("latest_reply", 0) or 0) > wm_ts:
+            rep = slack("conversations.replies", channel=ch["id"], ts=m["ts"], oldest=oldest, limit=200)
+            for r in rep.get("messages", []):
+                if r.get("ts") != m.get("ts") and float(r.get("ts", 0)) > wm_ts and counts(r, ch["mode"]):
+                    n += 1
+    return n
+
+
+def slack_identity():
+    res = slack("auth.test")
+    return f"Slack token: workspace {res.get('team')}, user {res.get('user')} ({res.get('user_id')})"
+
+
+def collect_slack(wm, hits, errors):
     wm_ts, oldest, watched = wm.timestamp(), f"{wm.timestamp():.6f}", set()
     for ch in CFG["slack_channels"]:
         watched.add(ch["id"])
-        n = 0
-        for m in slack("conversations.history", channel=ch["id"], limit=100).get("messages", []):
-            if float(m.get("ts", 0)) > wm_ts and counts(m, ch["mode"]):
-                n += 1
-            if float(m.get("latest_reply", 0) or 0) > wm_ts:
-                rep = slack("conversations.replies", channel=ch["id"], ts=m["ts"], oldest=oldest, limit=200)
-                for r in rep.get("messages", []):
-                    if r.get("ts") != m.get("ts") and float(r.get("ts", 0)) > wm_ts and counts(r, ch["mode"]):
-                        n += 1
+        try:
+            n = count_channel(ch, wm_ts, oldest)
+        except RuntimeError as e:
+            errors.append(f"{ch['label']}: {str(e).split()[-1]}")
+            continue
         if n:
             hits[f"Slack - {ch['label']}"] = n
     query = CFG.get("mention_query", f"<@{ME}>")
-    res = slack("search.messages", query=query, sort="timestamp", sort_dir="desc", count=20)
-    n = sum(1 for m in res.get("messages", {}).get("matches", [])
-            if float(m.get("ts", 0)) > wm_ts and m.get("user") != ME
-            and (m.get("channel") or {}).get("id") not in watched)
-    if n:
-        hits["Slack - mention in another channel"] = n
+    try:
+        res = slack("search.messages", query=query, sort="timestamp", sort_dir="desc", count=20)
+        n = sum(1 for m in res.get("messages", {}).get("matches", [])
+                if float(m.get("ts", 0)) > wm_ts and m.get("user") != ME
+                and (m.get("channel") or {}).get("id") not in watched)
+        if n:
+            hits["Slack - mention in another channel"] = n
+    except RuntimeError as e:
+        errors.append(f"mention search: {str(e).split()[-1]}")
 
 
 Q_NOTIF = """query($ts: DateTimeOrDuration!) {
@@ -134,7 +151,7 @@ def collect(wm):
     hits, errors = {}, []
     for part in (collect_slack, collect_linear):
         try:
-            part(wm, hits)
+            part(wm, hits, errors) if part is collect_slack else part(wm, hits)
         except RuntimeError as e:
             errors.append(str(e))
         except Exception as e:
@@ -158,6 +175,11 @@ def post(hits, errors, since, now, test):
     head = "TEST round" if test else "New activity"
     body = (f"**{head}** since {since.astimezone(TZ):%d.%m %H:%M}, checked {now.astimezone(TZ):%H:%M} (Berlin)\n\n"
             + "\n".join(lines))
+    if test:
+        try:
+            body += "\n\n" + slack_identity()
+        except RuntimeError as e:
+            body += f"\n\nSlack token check failed: {str(e).split()[-1]}"
     if not test:
         body += f"\n\n<!-- {MARK} {now:%Y-%m-%dT%H:%M:%SZ} -->"
     github("POST", f"/repos/{REPO}/issues/{PR}/comments", {"body": body})
