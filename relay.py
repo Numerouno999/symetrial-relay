@@ -185,6 +185,13 @@ def post(hits, errors, since, now, test):
     github("POST", f"/repos/{REPO}/issues/{PR}/comments", {"body": body})
 
 
+def is_active(now):
+    h = now.astimezone(TZ).hour
+    if ACTIVE_FROM < ACTIVE_UNTIL:
+        return ACTIVE_FROM <= h < ACTIVE_UNTIL
+    return h >= ACTIVE_FROM or h < ACTIVE_UNTIL  # window crosses midnight, e.g. 6 to 2
+
+
 def main():
     test = "--test" in sys.argv
     started = time.monotonic()
@@ -195,7 +202,7 @@ def main():
         wm = None
     while True:
         now = datetime.now(timezone.utc)
-        if test or ACTIVE_FROM <= now.astimezone(TZ).hour < ACTIVE_UNTIL:
+        if test or is_active(now):
             since = now - timedelta(hours=24) if test else max(wm or now - timedelta(minutes=15), now - MAX_LOOKBACK)
             hits, errors = collect(since)
             log(f"round ok, hits={sum(hits.values())}, errors={len(errors)}")
