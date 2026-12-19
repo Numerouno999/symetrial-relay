@@ -1,0 +1,44 @@
+name: relay
+on:
+  workflow_dispatch:
+    inputs:
+      test:
+        description: "One test round over the last 24 h, posts a TEST comment"
+        type: boolean
+        default: false
+  schedule:
+    - cron: "7,37 * * * *"
+permissions:
+  contents: write
+  actions: write
+concurrency:
+  group: relay-${{ inputs.test && 'test' || 'loop' }}
+  cancel-in-progress: false
+jobs:
+  relay:
+    runs-on: ubuntu-latest
+    timeout-minutes: 350
+    steps:
+      - uses: actions/checkout@v4
+      - name: Keepalive (avoids the 60-day schedule pause)
+        if: ${{ !inputs.test }}
+        run: |
+          last=$(git log -1 --format=%ct)
+          if [ $(( $(date +%s) - last )) -gt $(( 50 * 86400 )) ]; then
+            git config user.name "relay-bot"
+            git config user.email "relay-bot@users.noreply.github.com"
+            git commit --allow-empty -m "keepalive"
+            git push
+          fi
+      - name: Relay loop
+        env:
+          RELAY_CONFIG: ${{ secrets.RELAY_CONFIG }}
+          SLACK_USER_TOKEN: ${{ secrets.SLACK_USER_TOKEN }}
+          LINEAR_API_KEY: ${{ secrets.LINEAR_API_KEY }}
+          INBOX_TOKEN: ${{ secrets.INBOX_TOKEN }}
+        run: python3 relay.py ${{ inputs.test && '--test' || '' }}
+      - name: Restart
+        if: ${{ success() && !inputs.test }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh workflow run relay.yml --repo "$GITHUB_REPOSITORY"
